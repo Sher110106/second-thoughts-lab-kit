@@ -1,0 +1,5 @@
+sensor-data/
+st-sensor-data/
+*.csv
+*.tsv
+imported/

@@ -1,0 +1,8 @@
+{
+  "name": "second-thoughts-lab-kit",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  }
+}
