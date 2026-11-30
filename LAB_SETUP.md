@@ -63,7 +63,7 @@ The sensors add about 10 minutes: putting on the strap, calibration, about 2.5 m
 
 **Before they arrive**
 
-1. In the researcher console, create the session and tick **Lab session with the eye tracker and the ECG chest strap**. The consent page then describes both sensors. Note the study code.
+1. In the researcher console, choose **Pilot participant** (Demo sessions stay out of the study data), pick the first-answer time limit (60 seconds unless the team has agreed otherwise), and tick **Lab session with the eye tracker and the ECG chest strap**. The consent page then describes both sensors and the time limit. Note the study code, and type exactly that code into the recorder.
 2. Open Gazepoint Control. Have the strap wet and ready.
 
 **With the participant**

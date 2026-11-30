@@ -74,7 +74,7 @@ export function parseArgs(argv) {
     else throw new Error(`Unknown option ${arg}. Use --help.`);
   }
   if (opts.help) return opts;
-  if (!/^[A-Za-z0-9_-]{1,40}$/.test(opts.studyCode ?? '')) throw new Error('--study-code is required: 1-40 letters, digits, - or _.');
+  if (!/^[A-Za-z0-9_-]{3,40}$/.test(opts.studyCode ?? '')) throw new Error('--study-code is required: the code from the researcher console, 3-40 letters, digits, - or _.');
   if (!Number.isInteger(opts.port) || opts.port < 1024 || opts.port > 65535) throw new Error('--port must be a whole number from 1024 to 65535.');
   if (opts.ppgRateHz !== null && !(opts.ppgRateHz > 0 && opts.ppgRateHz <= 5000)) throw new Error('--ppg-rate must be a positive number of samples per second.');
   if (opts.ecg !== null && !/^[A-Za-z0-9 _:.-]{1,40}$/.test(opts.ecg)) throw new Error('--ecg must be a sensor name such as Movesense, or a Bluetooth address.');

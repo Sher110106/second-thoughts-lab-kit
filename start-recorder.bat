@@ -10,8 +10,14 @@ if errorlevel 1 (
 )
 echo Second Thoughts lab recorder
 echo.
+:askcode
 set "CODE="
 set /p CODE=Study code from the researcher console, for example ST-1A2B3C4D:
+if not defined CODE goto askcode
+if "%CODE:~2,1%"=="" (
+  echo That is too short for a study code. Type the code exactly as the researcher console shows it.
+  goto askcode
+)
 set "GAZE="
 set /p GAZE=Is the eye tracker in use? [Y/n]:
 set "ECG="
