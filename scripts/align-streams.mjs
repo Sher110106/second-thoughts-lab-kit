@@ -36,7 +36,7 @@ export function alignStreams(session, samples, alignment) {
     const map = maps.get(sample.streamId);
     if (!map) throw new Error(`No verified mapping for stream ${sample.streamId}.`);
     if (sample.sessionId !== state.sessionId) throw new Error('Sensor sample belongs to another session.');
-    if (!['device', 'test-fixture'].includes(sample.source)) throw new Error('Sample source must explicitly be device or test-fixture.');
+    if (!['device', 'test-fixture'].includes(sample.source)) throw new Error("Sample source must explicitly be 'device' or 'test-fixture'.");
     if (sample.clockDomain !== map.clockDomain) throw new Error('Sample and mapping clock domains differ.');
     if (!Number.isInteger(sample.sequence) || !finite(sample.sourceTimestamp)) throw new Error('Sample sequence and source timestamp are required.');
     if (sample.sequence <= (lastSequence.get(sample.streamId) ?? -Infinity) ||
