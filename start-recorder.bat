@@ -12,18 +12,25 @@ echo Second Thoughts lab recorder
 echo.
 set "CODE="
 set /p CODE=Study code from the researcher console, for example ST-1A2B3C4D:
-set "RATE="
-set /p RATE=PPG Actual Frame Rate shown in the MAXREFDES280 app, for example 25:
 set "GAZE="
 set /p GAZE=Is the eye tracker in use? [Y/n]:
-set "RATEARG="
-if not "%RATE%"=="" set "RATEARG=--ppg-rate %RATE%"
+set "ECG="
+set /p ECG=Is the ECG chest strap in use? [Y/n]:
 set "GAZEARG="
-if /i "%GAZE%"=="n" set "GAZEARG=--no-gaze"
+if /i "%GAZE:~0,1%"=="n" set "GAZEARG=--no-gaze"
+set "DEVICE=Movesense"
+if exist "%~dp0ecg-device.txt" set /p DEVICE=<"%~dp0ecg-device.txt"
+set "RATE=256"
+if exist "%~dp0ecg-rate.txt" set /p RATE=<"%~dp0ecg-rate.txt"
 set "OUT=%USERPROFILE%\st-sensor-data"
 echo.
 echo Recordings go to %OUT%
 echo.
-node "%~dp0lab\recorder.mjs" --study-code "%CODE%" %RATEARG% %GAZEARG% --out "%OUT%"
+if /i "%ECG:~0,1%"=="n" (
+  node "%~dp0lab\recorder.mjs" --study-code "%CODE%" %GAZEARG% --out "%OUT%"
+) else (
+  echo ECG strap: %DEVICE% at %RATE% samples per second
+  node "%~dp0lab\recorder.mjs" --study-code "%CODE%" %GAZEARG% --ecg "%DEVICE%" --ecg-rate %RATE% --out "%OUT%"
+)
 echo.
 pause

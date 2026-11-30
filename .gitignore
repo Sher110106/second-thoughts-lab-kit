@@ -3,3 +3,6 @@ st-sensor-data/
 *.csv
 *.tsv
 imported/
+ecg-device.txt
+ecg-rate.txt
+__pycache__/

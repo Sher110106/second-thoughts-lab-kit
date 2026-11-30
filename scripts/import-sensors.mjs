@@ -1,12 +1,13 @@
 // Converts a lab recording (lab/recorder.mjs output; several folders if the recorder was restarted),
-// the matching study-session JSON export and, optionally, the MAXREFDES280 PPG log into normalized
-// stream files for scripts/align-streams.mjs. Every clock relation is measured from the recording
-// itself, and quality.json says how. Run `node scripts/import-sensors.mjs --help`.
+// the matching study-session JSON export and, for the old wrist band, the MAXREFDES280 PPG log into
+// normalized stream files for scripts/align-streams.mjs. Every clock relation is measured from the
+// recording itself, and quality.json says how. Run `node scripts/import-sensors.mjs --help`.
 //
-// Clocks: gaze times are kept on the lab computer's monotonic clock (process.hrtime; on Windows the
-// same QueryPerformanceCounter that Gazepoint's TIME_TICK and Chrome's performance.now() use). Pings
-// from the check page fit browser time against it. The wall clock (Date.now) is used only to read the
-// PPG file name's start time.
+// Clocks: gaze and ECG times are kept on the lab computer's monotonic clock (process.hrtime; on
+// Windows the same QueryPerformanceCounter that Gazepoint's TIME_TICK and Chrome's performance.now()
+// use). ECG packets carry the strap's own clock; lab/ecg.mjs fits it to their arrival times. Pings
+// from the check page fit browser time against the monotonic clock. The wall clock (Date.now) is used
+// only to read the PPG file name's start time.
 
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -14,12 +15,22 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { parseTag, recordChannels, tickFrequencyCandidates, tickToNs } from '../lab/opengaze.mjs';
+import { ECG_KINDS, RAW_COUNT_UV, fitEcgClock, parseEcgLine } from '../lab/ecg.mjs';
 import { deviceTimes, detectTaps, fileNameStartEpochMs, fitTapPairs, matchTaps, parsePpgCsv, resolveColumns } from '../lab/ppg.mjs';
 
-export const IMPORT_VERSION = 2;
-export const LAB_CONSENT_VERSION = 'pilot_consent_v1_lab_sensors';
+export const IMPORT_VERSION = 3;
+// Consent wording versions and the sensors each one describes to the participant.
+export const LAB_CONSENT_VERSION = 'pilot_consent_v1_lab_sensors';      // eye tracker + wrist PPG band
+export const LAB_ECG_CONSENT_VERSION = 'pilot_consent_v2_lab_gaze_ecg'; // eye tracker + ECG chest strap
+export const CONSENTED_SENSORS = { [LAB_CONSENT_VERSION]: ['gaze', 'ppg'], [LAB_ECG_CONSENT_VERSION]: ['gaze', 'ecg'] };
 const GAZE_STREAM = 'gaze-gp3';
 const PPG_STREAM = 'ppg-max86171';
+const ECG_STREAM = 'ecg-movesense';
+const ECG_MOTION_STREAM = 'ecg-movesense-motion';
+// The fit follows the fastest packets, which still took some Bluetooth delivery time that the
+// recording cannot measure. ECG times may be late by that much; this allowance goes into the residual.
+const BLE_FLOOR_ALLOWANCE_MS = 10;
+const ECG_GAP_MS = 500;
 const DOT_MS = 2000;
 
 const HELP = `Import a sensed session
@@ -34,8 +45,8 @@ const HELP = `Import a sensed session
 --session is the "Download JSON" export from the researcher console for the same study code. The
 participant must have seen the lab-sensor consent wording, or the import stops. Give --recording
 more than once if the recorder was restarted during the session (same computer, no reboot).
-Writes gaze.jsonl + gaze.alignment.json, ppg.jsonl + ppg.alignment.json (with --ppg), and
-quality.json. Then run scripts/align-streams.mjs once per stream. Output files hold research data:
+Writes gaze.jsonl + gaze.alignment.json, ecg.jsonl + ecg-motion.jsonl + ecg.alignment.json (when the
+recorder ran with --ecg), ppg.jsonl + ppg.alignment.json (with --ppg), and quality.json. Then run scripts/align-streams.mjs once per stream. Output files hold research data:
 keep them in restricted storage.`;
 
 const median = values => {
@@ -369,6 +380,103 @@ async function convertPpg({ opts, manifest, sessionId, out, tapBlocks, wallToBro
   return { report, mapping };
 }
 
+async function readEcgRaw(file) {
+  const ecg = []; const motion = []; const statuses = [];
+  const lines = readline.createInterface({ input: createReadStream(file, 'utf8'), crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (line.startsWith('#') || !line.trim()) continue;
+    const [, mono, ...rest] = line.split('\t');
+    const parsed = parseEcgLine(rest.join('\t'));
+    if (!parsed || !mono) continue;
+    const hostMs = monoMs(mono);
+    if (parsed.kind === 'S') statuses.push({ hostMs, ...parsed.status });
+    else if (ECG_KINDS.has(parsed.kind)) ecg.push({ deviceMs: parsed.deviceMs, hostMs, n: parsed.values.length, kind: parsed.kind, values: parsed.values });
+    else motion.push({ deviceMs: parsed.deviceMs, hostMs, n: parsed.values.length / 3, values: parsed.values });
+  }
+  return { ecg, motion, statuses };
+}
+
+// Writes every sample of one stream on the recorder's monotonic clock. Returns per-segment clock facts.
+async function writeDeviceSamples({ writer, packets, rateHz, streamId, sessionId, channels, state }) {
+  const segments = fitEcgClock(packets, rateHz);
+  for (const seg of segments) {
+    for (const [i, p] of seg.segment.entries()) {
+      for (let k = 0; k < p.n; k++) {
+        const ts = seg.sampleHostMs(i, k);
+        if (ts <= state.lastTs) { state.overlap++; continue; }
+        if (state.lastTs > -Infinity && ts - state.lastTs > ECG_GAP_MS) state.gaps.push([state.lastTs, ts]);
+        state.first ??= ts;
+        state.lastTs = ts;
+        await writer.write(JSON.stringify({ schemaVersion: 1, sessionId, streamId, source: 'device', clockDomain: 'lab-host-monotonic',
+          sequence: ++state.sequence, sourceTimestamp: Math.round(ts * 1000) / 1000, channels: channels(p, k) }));
+        state.onSample?.(ts, p, k);
+      }
+    }
+  }
+  return segments.map(seg => ({ packets: seg.segment.length, effectiveRateHz: round(1000 / seg.period.periodMs, 3), droppedSamples: seg.period.dropped, gaps: seg.period.gaps,
+    timestampResidualMs: round(seg.period.residualMs, 2), timestampRmsMs: round(seg.period.rmsResidualMs, 2), driftPpm: round(seg.fit.driftPpm, 1), floorRmsMs: round(seg.fit.floorRmsMs, 2),
+    medianDelayMs: round(seg.fit.medianDelayMs, 1), p95DelayMs: round(seg.fit.p95DelayMs, 1), spanS: round((seg.segment.at(-1).deviceMs - seg.segment[0].deviceMs) / 1000) }));
+}
+
+// Share of [from, to] (recorder ms) covered by samples, counting gaps longer than ECG_GAP_MS.
+function coverage(state, from, to) {
+  if (!(to > from) || state.first === null) return { pct: state.first === null ? 0 : null, longestGapS: null };
+  const holes = [[-Infinity, state.first], ...state.gaps, [state.lastTs, Infinity]];
+  let missing = 0; let longest = 0;
+  for (const [a, b] of holes) {
+    const overlap = Math.max(0, Math.min(b, to) - Math.max(a, from));
+    missing += overlap; longest = Math.max(longest, overlap);
+  }
+  return { pct: round(100 * (1 - missing / (to - from))), longestGapS: round(longest / 1000) };
+}
+
+async function convertEcg({ recordings, sessionId, out, studySpan }) {
+  const ecgWriter = lineWriter(path.join(out, 'ecg.jsonl'));
+  const motionWriter = lineWriter(path.join(out, 'ecg-motion.jsonl'));
+  const ecgState = { sequence: 0, lastTs: -Infinity, first: null, gaps: [], overlap: 0 };
+  const motionState = { sequence: 0, lastTs: -Infinity, first: null, gaps: [], overlap: 0 };
+  // Flat one-second stretches (range under 0.02 mV) usually mean an electrode lost skin contact.
+  let second = null; let lo = Infinity; let hi = -Infinity; let seconds = 0; let flatSeconds = 0;
+  const amplitudeSample = [];
+  ecgState.onSample = (ts, p, k) => {
+    const mv = p.kind === 'ER' ? p.values[k] * RAW_COUNT_UV / 1000 : p.values[k];
+    const s = Math.floor(ts / 1000);
+    if (s !== second) { if (second !== null) { seconds++; if (hi - lo < 0.02) flatSeconds++; } second = s; lo = Infinity; hi = -Infinity; }
+    lo = Math.min(lo, mv); hi = Math.max(hi, mv);
+    if (ecgState.sequence % 50 === 0) amplitudeSample.push(mv);
+  };
+  const perRecording = [];
+  const units = new Set();
+  for (const { folder, manifest } of recordings) {
+    if (!manifest.ecg?.requested) continue;
+    const raw = await readEcgRaw(path.join(folder, manifest.files?.ecg ?? 'ecg-raw.tsv'));
+    for (const p of raw.ecg) units.add(p.kind === 'EM' ? 'mV' : 'raw counts (converted at 0.38147 uV per count)');
+    const rateHz = manifest.ecg.rateHz;
+    const ecgSegments = await writeDeviceSamples({ writer: ecgWriter, packets: raw.ecg, rateHz, streamId: ECG_STREAM, sessionId, state: ecgState,
+      channels: (p, k) => (p.kind === 'EM' ? { ecg_mV: p.values[k] } : { ecg_mV: Math.round(p.values[k] * RAW_COUNT_UV) / 1000, ecg_counts: p.values[k] }) });
+    const motionSegments = await writeDeviceSamples({ writer: motionWriter, packets: raw.motion, rateHz: manifest.ecg.accRateHz ?? 52, streamId: ECG_MOTION_STREAM, sessionId, state: motionState,
+      channels: (p, k) => ({ x: p.values[3 * k], y: p.values[3 * k + 1], z: p.values[3 * k + 2] }) });
+    perRecording.push({ recording: path.basename(folder), sensor: manifest.ecg.sensor ?? null, nominalRateHz: rateHz, packets: raw.ecg.length,
+      samples: raw.ecg.reduce((s, p) => s + p.n, 0), connections: raw.statuses.filter(x => x.state === 'streaming').length,
+      helperErrors: raw.statuses.filter(x => x.state === 'error').length, segments: ecgSegments, motionSegments });
+  }
+  await ecgWriter.end(); await motionWriter.end();
+  if (second !== null) { seconds++; if (hi - lo < 0.02) flatSeconds++; }
+  const fits = perRecording.flatMap(r => r.segments);
+  const sorted = amplitudeSample.sort((a, b) => a - b);
+  return {
+    samples: ecgState.sequence, motionSamples: motionState.sequence, units: [...units], recordings: perRecording,
+    durationS: ecgState.first === null ? 0 : round((ecgState.lastTs - ecgState.first) / 1000),
+    studyCoverage: studySpan ? coverage(ecgState, ...studySpan) : null,
+    flatSecondsPct: seconds ? round(100 * flatSeconds / seconds) : null,
+    amplitudeMv: sorted.length ? { p1: round(quantile(sorted, 0.01), 3), median: round(median(sorted), 3), p99: round(quantile(sorted, 0.99), 3) } : null,
+    overlappingSamplesSkipped: ecgState.overlap,
+    worstFloorRmsMs: fits.length ? Math.max(...fits.map(f => f.floorRmsMs ?? 0)) : null,
+    worstDriftPpm: fits.length ? Math.max(...fits.map(f => Math.abs(f.driftPpm ?? 0))) : null,
+    worstTimestampRmsMs: fits.length ? Math.max(...fits.map(f => f.timestampRmsMs ?? 0)) : null
+  };
+}
+
 export async function importSensors(opts) {
   const folders = Array.isArray(opts.recording) ? opts.recording : opts.recording ? [opts.recording] : [];
   if (!folders.length || !opts.session || !opts.out) throw new Error('--recording, --session and --out are required. Use --help.');
@@ -378,8 +486,14 @@ export async function importSensors(opts) {
   const state = exported.state ?? exported;
   if (!state?.sessionId || !Array.isArray(state.events)) throw new Error('--session must be the researcher console JSON export (with state.events).');
   if (state.studyCode && manifest.studyCode !== state.studyCode) throw new Error(`Study codes differ: recording ${manifest.studyCode}, session ${state.studyCode}.`);
-  if (state.consent?.wordingVersion !== LAB_CONSENT_VERSION) {
+  const consented = CONSENTED_SENSORS[state.consent?.wordingVersion];
+  if (!consented) {
     throw new Error(`This participant did not agree to the lab-sensor consent wording (consent version: ${state.consent?.wordingVersion ?? 'none'}). Their sensor data must not be imported. Lab sessions must be created with the "Lab session" option.`);
+  }
+  const recorded = [...(recordings.some(r => r.manifest.gazepoint?.requested) ? ['gaze'] : []), ...(recordings.some(r => r.manifest.ecg?.requested) ? ['ecg'] : []), ...(opts.ppg ? ['ppg'] : [])];
+  const notCovered = recorded.filter(sensor => !consented.includes(sensor));
+  if (notCovered.length) {
+    throw new Error(`The participant's consent (${state.consent.wordingVersion}) describes ${consented.join(' and ')} only, not ${notCovered.join(' and ')}. That data must not be imported.`);
   }
   await mkdir(opts.out, { recursive: true });
   const warnings = [];
@@ -449,6 +563,26 @@ export async function importSensors(opts) {
     if (!allTick) warnings.push('TIME_TICK could not be read on the recorder clock for every recording; those gaze times are receipt times.');
   }
 
+  if (recordings.some(r => r.manifest.ecg?.requested)) {
+    const studySpan = trialEvents.length ? [browser.toRecorder(Math.min(...trialEvents) - gap), browser.toRecorder(Math.max(...trialEvents) - gap)] : null;
+    const ecgReport = await convertEcg({ recordings, sessionId: state.sessionId, out: opts.out, studySpan });
+    const floor = ecgReport.worstFloorRmsMs;
+    // The strap's own timestamps must sit on a straight line (RMS 3 ms), its clock must fit the arrivals
+    // (floor RMS 10 ms), and its drift must be plausible for a crystal clock.
+    const verified = ecgReport.samples > 0 && floor !== null && floor <= 10 && ecgReport.worstDriftPpm < 1000 && ecgReport.worstTimestampRmsMs <= 3;
+    const base = { clockDomain: 'lab-host-monotonic', sourceUnit: 'ms', referenceSourceTimestamp: browser.refMonoMs,
+      referenceTaskEpochMs: browser.toBrowser(browser.refMonoMs) + gap, scale: browser.scale,
+      residualMs: round(residualBase + (floor ?? 0) + BLE_FLOOR_ALLOWANCE_MS, 2), verified,
+      method: `strap clock fitted to packet arrival (fastest packet per 10 s; worst floor RMS ${floor ?? '-'} ms, drift up to ${ecgReport.worstDriftPpm ?? '-'} ppm), allowance ${BLE_FLOOR_ALLOWANCE_MS} ms for the shortest Bluetooth delay; browser-recorder pings (${browser.exchanges} round(s) over ${round(browser.spanS)} s); study-page clock gap ${round(gap, 2)} ms applied` };
+    const mappings = [{ streamId: ECG_STREAM, ...base }, ...(ecgReport.motionSamples ? [{ streamId: ECG_MOTION_STREAM, ...base }] : [])];
+    await writeFile(path.join(opts.out, 'ecg.alignment.json'), JSON.stringify({ schemaVersion: 1, mappings }, null, 2) + '\n', { mode: 0o600 });
+    quality.ecg = { ...ecgReport, mapping: mappings[0] };
+    if (!ecgReport.samples) warnings.push('The recorder ran with --ecg but saved no ECG samples. Was the strap streaming (see the check page)?');
+    else if (!verified) warnings.push(`ECG clock fit is poor (floor RMS ${floor} ms, drift ${ecgReport.worstDriftPpm} ppm, strap timestamp RMS ${ecgReport.worstTimestampRmsMs} ms); mapping left unverified.`);
+    if (ecgReport.studyCoverage?.pct !== null && ecgReport.studyCoverage?.pct < 95) warnings.push(`ECG covers only ${ecgReport.studyCoverage.pct}% of the study questions (longest gap ${ecgReport.studyCoverage.longestGapS} s).`);
+    if (ecgReport.flatSecondsPct > 5) warnings.push(`${ecgReport.flatSecondsPct}% of ECG seconds are flat; an electrode probably lost skin contact.`);
+  }
+
   if (opts.ppg) {
     const tapBlocks = ['start', 'end'].map(mode => ({ mode, taps: page.filter(m => m.type === 'sync_tap' && m.mode === mode) })).filter(b => b.taps.length);
     if (tapBlocks.length < 2) warnings.push(`Sync taps found for ${tapBlocks.map(b => b.mode).join(' and ') || 'no block'}; both the start and end check pages are needed to align the PPG file.`);
@@ -488,10 +622,15 @@ async function cli() {
   const quality = await importSensors(opts);
   console.log(`Imported ${quality.studyCode}.`);
   if (quality.gaze) console.log(`Gaze: ${quality.gaze.samples} samples, ${quality.gaze.rateHz} Hz, eyes found ${quality.gaze.onScreenPct}%, pupil ${quality.gaze.pupilValidPct}%, target error ${quality.gaze.medianErrorCssPx ?? '-'} px, arrival ${quality.gaze.medianArrivalMs ?? '-'} ms.`);
+  if (quality.ecg) console.log(`ECG: ${quality.ecg.samples} samples over ${quality.ecg.durationS} s (${quality.ecg.units.join('; ') || 'no unit'}), study questions covered ${quality.ecg.studyCoverage?.pct ?? '-'}%, flat ${quality.ecg.flatSecondsPct ?? '-'}%; clock ${quality.ecg.mapping.verified ? `verified, residual ${quality.ecg.mapping.residualMs} ms` : 'NOT verified'}.`);
   if (quality.ppg) console.log(`PPG: ${quality.ppg.samplesWritten} samples; sync ${quality.ppg.mapping?.verified ? `verified, residual ${quality.ppg.mapping.residualMs} ms` : 'NOT verified'}.`);
   for (const warning of quality.warnings) console.log(`Warning: ${warning}`);
   console.log('\nNext, for each stream with a verified mapping:');
   console.log(`  node scripts/align-streams.mjs --session ${opts.session} --streams ${path.join(opts.out, 'gaze.jsonl')} --alignment ${path.join(opts.out, 'gaze.alignment.json')} --out ${path.join(opts.out, 'gaze.aligned.jsonl')}`);
+  if (quality.ecg) {
+    console.log(`  node scripts/align-streams.mjs --session ${opts.session} --streams ${path.join(opts.out, 'ecg.jsonl')} --alignment ${path.join(opts.out, 'ecg.alignment.json')} --out ${path.join(opts.out, 'ecg.aligned.jsonl')}`);
+    if (quality.ecg.motionSamples) console.log(`  node scripts/align-streams.mjs --session ${opts.session} --streams ${path.join(opts.out, 'ecg-motion.jsonl')} --alignment ${path.join(opts.out, 'ecg.alignment.json')} --out ${path.join(opts.out, 'ecg-motion.aligned.jsonl')}`);
+  }
   if (quality.ppg) console.log(`  node scripts/align-streams.mjs --session ${opts.session} --streams ${path.join(opts.out, 'ppg.jsonl')} --alignment ${path.join(opts.out, 'ppg.alignment.json')} --out ${path.join(opts.out, 'ppg.aligned.jsonl')}`);
 }
 

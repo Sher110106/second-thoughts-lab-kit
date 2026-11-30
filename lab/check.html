@@ -25,6 +25,7 @@
   .cue.on { background: var(--ink); }
   button:disabled { opacity: .45; cursor: not-allowed; }
   .cross { font-size: 56px; font-weight: 300; line-height: 1; user-select: none; color: var(--ink); }
+  .trace { display: block; width: 100%; max-width: 640px; height: 120px; margin: 12px auto 0; background: var(--paper); border: 1px solid var(--line); }
   .banner { position: fixed; left: 0; right: 0; bottom: 0; padding: 10px 16px; background: var(--alert); color: #fff; font-size: 15px; text-align: center; }
   [hidden] { display: none !important; }
 </style>
@@ -37,6 +38,7 @@
 const params = new URLSearchParams(location.search);
 const MODE = params.get('mode') === 'end' ? 'end' : 'start';
 const BASELINE_S = Math.min(600, Math.max(10, Number(params.get('baseline')) || 90));
+// Space-bar sync taps are only for the old wrist PPG band (recorder started with --ppg-rate).
 const TAPS = 6;
 // Presses are cued at random gaps, so the pattern of presses can match the band's jolts at only one offset.
 const CUE_GAP_MS = [700, 1800];
@@ -47,6 +49,7 @@ const DOTS = [[0.5, 0.5], [0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9], [0.5, 
 const root = document.getElementById('root');
 const banner = document.getElementById('banner');
 let seq = 0;
+let recorderStatus = null;
 const queue = [];
 let sending = false;
 
@@ -132,18 +135,47 @@ async function introScreen() {
   root.innerHTML = `<div class="screen"><div class="card">
     <h1>Sensor check (${MODE === 'start' ? 'start' : 'end'} of session)</h1>
     <p>Researcher: press <strong>F11</strong> so the browser fills the screen, then click Begin.</p>
-    <p class="muted">Keep the recorder window open. Gazepoint Control must stay open and calibrated, and the PPG app must be recording.</p>
+    <p class="muted">Keep the recorder window open. Gazepoint Control must stay open and calibrated, and the ECG strap must be on.</p>
     <div id="status" class="status">Checking the recorder…</div>
+    <canvas id="trace" class="trace" width="640" height="120" hidden aria-label="Last five seconds of ECG"></canvas>
+    <p id="trace-note" class="muted" hidden>Last 5 seconds of ECG. Each heartbeat should show as a sharp spike at a steady rhythm.</p>
     <button id="begin" type="button">Begin</button></div></div>`;
   const statusNode = document.getElementById('status');
   const beginButton = document.getElementById('begin');
   beginButton.disabled = true;
   let stopped = false;
+  const canvas = document.getElementById('trace');
+  const drawTrace = async () => {
+    if (stopped) return;
+    try {
+      const data = await (await fetch('/ecg', { cache: 'no-store', signal: AbortSignal.timeout(1000) })).json();
+      const values = data.samples || [];
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (values.length > 1) {
+        // Scale to the 1st-99th percentile so one spike from movement does not flatten the trace.
+        const sorted = [...values].sort((a, b) => a - b);
+        const lo = sorted[Math.floor(0.01 * (sorted.length - 1))];
+        const hi = sorted[Math.ceil(0.99 * (sorted.length - 1))];
+        const span = Math.max(hi - lo, 0.05);
+        const total = 5 * data.rateHz;
+        ctx.strokeStyle = '#222320'; ctx.lineWidth = 1.5; ctx.beginPath();
+        values.forEach((v, i) => {
+          const x = (i + total - values.length) / (total - 1) * canvas.width;
+          const y = canvas.height - 8 - (Math.min(hi, Math.max(lo, v)) - lo) / span * (canvas.height - 16);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      }
+    } catch {}
+    setTimeout(drawTrace, 250);
+  };
   const refresh = async () => {
     if (stopped) return;
     const g = geometry();
     let s = null;
     try { s = await (await fetch('/status', { cache: 'no-store', signal: AbortSignal.timeout(2000) })).json(); } catch {}
+    recorderStatus = s;
     beginButton.disabled = !s;
     beginButton.title = s ? '' : 'Waiting for the recorder';
     const gaze = !s ? '<span class="bad">Recorder not answering</span>'
@@ -151,7 +183,11 @@ async function introScreen() {
       : s.gazeConnected ? `<span class="good">Eye tracker connected</span> · ${esc(s.rateHz)} samples/s · eyes found ${esc(s.validPct ?? '-')}%`
       : '<span class="bad">Eye tracker not connected: open Gazepoint Control</span>';
     const fill = g.fillsScreen ? '<span class="good">Browser fills the screen</span>' : `<span class="bad">Browser does not fill the screen</span> (window ${g.innerWidth}×${g.innerHeight}, screen ${g.screenWidth}×${g.screenHeight}). Press F11.`;
-    statusNode.innerHTML = `${gaze}<br>${fill}<br><span class="muted">Study code: ${esc(s?.studyCode ?? '-')}</span>`;
+    const heart = !s || !s.ecgRequested ? 'ECG: off (recorder started without --ecg)'
+      : s.ecgState === 'streaming' ? `<span class="good">ECG streaming</span> · ${esc(s.ecgRateHz)} samples/s · ${esc(s.ecgName ?? 'sensor')} (${esc(s.ecgUnit ?? '-')})`
+      : `<span class="bad">ECG not streaming (${esc(s.ecgState)})</span>: check the strap is on with wet electrodes and not connected to a phone`;
+    statusNode.innerHTML = `${gaze}<br>${heart}<br>${fill}<br><span class="muted">Study code: ${esc(s?.studyCode ?? '-')}</span>`;
+    if (s?.ecgRequested && canvas.hidden) { canvas.hidden = false; document.getElementById('trace-note').hidden = false; drawTrace(); }
     setTimeout(refresh, 1000);
   };
   refresh();
@@ -238,7 +274,7 @@ async function doneScreen() {
   await drain();
   root.innerHTML = `<div class="screen"><div class="card"><h1>Done</h1>
     <p>${MODE === 'start' ? 'Thank you. The researcher will now open the study.' : 'Thank you. That was the last step.'}</p>
-    <p class="muted">Researcher: ${MODE === 'start' ? 'switch to the study tab (stay in full screen).' : 'stop the recorder (q), then Stop in the PPG app.'}</p></div></div>`;
+    <p class="muted">Researcher: ${MODE === 'start' ? 'switch to the study tab (stay in full screen).' : `stop the recorder (q)${recorderStatus?.ppgRequested ? ', then Stop in the PPG app' : ''}.`}</p></div></div>`;
 }
 
 (async function run() {
@@ -246,7 +282,7 @@ async function doneScreen() {
   log('check_start', { geometry: geometry(), userAgent: navigator.userAgent, baselineSeconds: MODE === 'start' ? BASELINE_S : 0 });
   root.innerHTML = '<div class="screen"><p class="muted">Preparing…</p></div>';
   await clockExchange();
-  await tapScreen();
+  if (recorderStatus?.ppgRequested) await tapScreen();
   await dotsScreen();
   if (MODE === 'start') await baselineScreen();
   await clockExchange();
